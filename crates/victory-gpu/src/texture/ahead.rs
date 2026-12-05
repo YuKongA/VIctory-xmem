@@ -6,11 +6,10 @@
 //! its texture only after its upload
 //! was black or grey in that frame, and in the next.
 //!
-//! Only a texture that no list has used is taken: made in the last second,
-//! in the common state, and never asked for an upload before
-//! ([`crate::resource::HostTexture::ahead`]). It stays in the common state
-//! (a copy queue's copies leave it there), from which the card's shaders read
-//! it as any texture.
+//! Only a texture that no list has used is taken: made in the last second
+//! on a virgin heap range, in the common state, and never asked for an
+//! upload before ([`crate::resource::HostTexture::ahead`]). Its copy leaves
+//! it in the common state, from which the card's shaders read it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -112,11 +111,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if copy
-        .ahead
-        .compare_exchange(NONE, PENDING, Relaxed, Relaxed)
-        .is_err()
-    {
+    if !reserve_upload(&copy.ahead, crate::pool::reused(&copy.texture)) {
         return turned_down();
     }
     super::PICKING.set(Some(there));
@@ -151,6 +146,11 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         .unwrap_or_else(|e| e.into_inner())
         .push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
+}
+
+fn reserve_upload(ahead: &AtomicU8, reused: Option<bool>) -> bool {
+    // COPY cannot issue an aliasing barrier. Leave other ranges to DIRECT.
+    reused == Some(false) && ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_ok()
 }
 
 /// Sends a job of [`take`] on its way.
@@ -391,6 +391,17 @@ pub(crate) fn fresh() -> AtomicU8 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_virgin_placement_can_reserve_a_copy_upload() {
+        let ahead = fresh();
+        assert!(!reserve_upload(&ahead, Some(true)));
+        assert!(!reserve_upload(&ahead, None));
+        assert_eq!(ahead.load(Relaxed), NONE);
+        assert!(reserve_upload(&ahead, Some(false)));
+        assert!(!reserve_upload(&ahead, Some(false)));
+        assert_eq!(ahead.load(Relaxed), PENDING);
+    }
+
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
     /// first on its way, and a later one is the list's.
@@ -421,7 +432,7 @@ mod tests {
         let texture = lease.this();
         crate::resource::want_level(texture, 0);
         let copy = crate::resource::host_copy(texture).unwrap();
-        if !crate::pool::fresh(&copy.texture) {
+        if !crate::pool::fresh(&copy.texture) || crate::pool::reused(&copy.texture) != Some(false) {
             return;
         }
         assert!(!there(texture));

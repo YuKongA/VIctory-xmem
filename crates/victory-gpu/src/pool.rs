@@ -636,6 +636,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    reused: bool,
     leaving: AtomicBool,
 }
 
@@ -877,6 +878,12 @@ fn with_reclaim<T>(texture: &ID3D12Resource, read: impl FnOnce(&Reclaim) -> T) -
     }
 }
 
+/// Whether this pooled texture may alias an earlier placement. No value
+/// means its allocation history is unknown.
+pub(crate) fn reused(texture: &ID3D12Resource) -> Option<bool> {
+    with_reclaim(texture, |reclaim| reclaim.reused)
+}
+
 pub(crate) fn piece_of(texture: &ID3D12Resource) -> Option<Piece> {
     with_reclaim(texture, |reclaim| reclaim.piece)
 }
@@ -892,11 +899,12 @@ pub(crate) fn leaving(texture: &ID3D12Resource) {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, reused: bool) {
     let made = Box::into_raw(Box::new(Reclaim {
         methods: &RECLAIM.0,
         references: AtomicU32::new(1),
         piece,
+        reused,
         leaving: AtomicBool::new(false),
     }));
     // SAFETY: a COM object of ours with one reference, which this takes and
@@ -1037,7 +1045,6 @@ pub(crate) unsafe fn texture_with_growth(
     if !grow {
         IN_HOLES[usize::from(taken.is_none())].fetch_add(1, Ordering::Relaxed);
     }
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = taken?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
@@ -1047,7 +1054,7 @@ pub(crate) unsafe fn texture_with_growth(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            give_back_with(&made, piece, again);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {

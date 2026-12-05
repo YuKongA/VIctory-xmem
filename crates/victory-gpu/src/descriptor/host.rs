@@ -545,10 +545,8 @@ pub(crate) struct Spans {
     sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
 }
 
-/// The first bytes of a placed texture that are its own: the 4 KiB block
-/// its smallest levels share. (Of 129
-/// pairs of overlapping neighbours in the listings of runs 188 and 189,
-/// none starts closer than 0x2000 to the one before it.)
+/// At most this many bytes at the start of a placed texture belong to it
+/// alone. Small textures like material palettes can be packed more closely.
 const HEAD: u64 = 4096;
 
 impl Spans {
@@ -583,10 +581,10 @@ impl Spans {
     /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
     /// the title wrote it now, so the slots whose views cannot be there
     /// with it are stale: they are returned, and forgotten. Those are the
-    /// views that start within [`HEAD`] bytes of it, at another address or
-    /// with another length: no two textures share the block of their
-    /// smallest levels, and a view that only reaches into the address range
-    /// of an older texture's larger levels says nothing. (Any overlap at
+    /// views whose texture starts inside the other's first [`HEAD`] bytes,
+    /// bounded by its actual length, unless both describe the same span.
+    /// A view that reaches only into another texture's larger levels says
+    /// nothing. (Any overlap at
     /// full size was the rule until run 188, where it made null the slots
     /// of textures packed that way: each view written took its neighbours
     /// out of the queue and off the card, for good.) Otherwise (a draw made
@@ -603,10 +601,13 @@ impl Spans {
         if end <= start {
             return Vec::new();
         }
-        // The spans the view cannot be there with.
+        // Later starts must lie in our head. Earlier starts must be close
+        // enough and their actual span must reach ours.
+        let head_end = end.min(start.saturating_add(HEAD));
         let clashing: Vec<u64> = self
             .by_start
-            .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+            .range(start.saturating_sub(HEAD - 1)..head_end)
+            .filter(|(at, span)| **at >= start || span.0 > start)
             .map(|(at, _)| *at)
             .collect();
         let mut stale = Vec::new();
@@ -6044,6 +6045,23 @@ mod tests {
         assert!(q.held.is_empty());
         assert!(q.sleepers.is_empty());
         assert_eq!(q.due(4, 240).len(), 240);
+    }
+
+    #[test]
+    fn small_textures_side_by_side_stay() {
+        let mut spans = Spans::default();
+        let at = 0xd_9933_8000u64;
+        for round in 0..3 {
+            for k in 0..8u32 {
+                let start = at + u64::from(k) * 0x400;
+                let stale = spans.note(100 * round + k, start, start + 0x400, true);
+                assert!(stale.is_empty(), "palette {k} evicted {stale:?}");
+            }
+        }
+        // A replacement covering the first two palettes still evicts them.
+        let mut stale = spans.note(999, at, at + 0x800, true);
+        stale.sort_unstable();
+        assert_eq!(stale, [0, 1, 100, 101, 200, 201]);
     }
 
     /// Textures of which only the smallest levels are held, packed into
