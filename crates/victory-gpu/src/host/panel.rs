@@ -758,6 +758,7 @@ fn upscaler() -> &'static Upscaler {
             Some("quality") => fsr(2.0 / 3.0, "Quality", "Q"),
             Some("balanced") => fsr(1.0 / 1.7, "Balanced", "B"),
             Some("performance") => fsr(0.5, "Performance", "P"),
+            Some("ultra-performance") => fsr(1.0 / 3.0, "Ultra Performance", "UP"),
             _ => {
                 let host = var("VICTORY_FSR_HOST").as_deref() == Some("1");
                 Upscaler {
